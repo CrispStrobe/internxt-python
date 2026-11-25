@@ -263,7 +263,7 @@ def login(email: Optional[str], password: Optional[str], password_stdin: bool,
         root_folder_id = credentials['user'].get('rootFolderId', '')
         
         click.echo(f"✅ Successfully logged in as: {user_email}")
-        if save_tfa_secret:
+        if save_tfa_secret and tfa_secret:  # non-empty: validated above
             try:
                 config_service.save_tfa_secret(user_email, tfa_secret)
                 where = config_service.get_keychain() or "the OS default keychain"

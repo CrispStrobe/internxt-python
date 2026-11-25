@@ -680,7 +680,7 @@ class DriveService:
                     f"{first_err}.{hint}")
 
         if self.verbose:
-            print(f"        [timing] parts complete; submitting files/finish")
+            print("        [timing] parts complete; submitting files/finish")
 
         content_hash = self.crypto.shard_hash_from_sha256(sha.digest())
         shard: Dict[str, Any] = {'hash': content_hash, 'uuid': file_network_uuid}

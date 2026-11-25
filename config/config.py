@@ -80,7 +80,7 @@ class MacKeychain:
              self.keychain],
             capture_output=True, text=True)
         if r.returncode not in (0, self.ITEM_NOT_FOUND):
-            raise RuntimeError(f"Cannot delete from keychain '{self.keychain}': {r.stderr.strip()}")
+            raise RuntimeError(f"Cannot remove the item in keychain '{self.keychain}': {r.stderr.strip()}")
 
 
 class ConfigService:
