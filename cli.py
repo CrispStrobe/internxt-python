@@ -137,7 +137,7 @@ def format_date(date_string: str) -> str:
 
 
 @click.group()
-@click.version_option(version='1.0.0')
+@click.version_option(version='1.1.1')
 def cli():
     """Internxt Python CLI with Path Support and Delete Operations"""
 
