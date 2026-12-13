@@ -6,6 +6,34 @@ import pytest
 from services.drive import drive_service
 
 
+@pytest.mark.parametrize(('kind', 'group', 'record', 'parent'), [
+    ('file', 'files', {'plainName': 'report', 'type': 'pdf', 'folderUuid': 'original'}, 'original'),
+    ('folder', 'folders', {'plainName': 'report', 'parent': {'uuid': 'original'}}, 'original'),
+])
+def test_restore_uses_the_original_parent_and_preserves_uuid(kind, group, record, parent):
+    item = {'uuid': 'item', **record}
+    empty = {'files': [], 'folders': []}
+    listed = {**empty, group: [item]}
+    with patch.object(drive_service.api, 'get_trash_content', return_value=listed), \
+         patch.object(drive_service.api, f'move_{kind}') as move, \
+         patch.object(drive_service, 'get_folder_content', side_effect=[empty, listed]) as contents:
+        assert drive_service.restore_trashed_item('item') == kind
+    move.assert_called_once_with('item', parent)
+    assert contents.call_count == 2
+    contents.assert_called_with(parent, max_age=0)
+
+
+def test_restore_checks_for_a_name_conflict_across_item_types():
+    trash = {'files': [{'uuid': 'item', 'plainName': 'Report', 'type': 'pdf'}], 'folders': []}
+    occupied = {'files': [], 'folders': [{'uuid': 'other', 'plainName': 'report.pdf'}]}
+    with patch.object(drive_service.api, 'get_trash_content', return_value=trash), \
+         patch.object(drive_service.api, 'move_file') as move, \
+         patch.object(drive_service, 'get_folder_content', return_value=occupied):
+        with pytest.raises(ValueError, match='already has an item'):
+            drive_service.restore_trashed_item('item', 'destination')
+    move.assert_not_called()
+
+
 # ---------- trash_file / trash_folder ----------
 
 def test_trash_file_clears_parent_cache_then_calls_api():

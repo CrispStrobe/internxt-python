@@ -469,15 +469,16 @@ def copy_path(source: str, target: str):
 
 @cli.command('mv')
 @click.argument('paths', nargs=-1, required=True)
-@click.option('--workers', '-w', type=int, default=4, show_default=True,
-              help='Parallel move workers (1 = serial)')
+@click.option('--workers', '-w', type=int,
+              help='Parallel move workers (default: 4, or 8 for batches of 32 files or more)')
 @click.option('--on-conflict', type=click.Choice(['skip', 'overwrite'], case_sensitive=False),
               default='skip', show_default=True,
               help='Action when target folder already contains an item with the same name')
 @click.option('--dry-run', '-n', is_flag=True, help='Show what would be moved without making changes')
 @click.option('--verbose', '-v', is_flag=True, help='Show per-item progress')
-def move_path(paths: Tuple[str, ...], workers: int, on_conflict: str,
-              dry_run: bool, verbose: bool):
+@click.option('--timings', is_flag=True, help='Show preflight, move, and verification durations')
+def move_path(paths: Tuple[str, ...], workers: Optional[int], on_conflict: str,
+              dry_run: bool, verbose: bool, timings: bool):
     """
     Move one or more files/folders into a target folder.
 
@@ -498,11 +499,22 @@ def move_path(paths: Tuple[str, ...], workers: int, on_conflict: str,
     *sources, target_path = paths
 
     try:
-        auth_service.get_auth_details()
+        phase_start = time.monotonic()
+        durations = {}
+
+        def finish_phase(phase: str) -> None:
+            nonlocal phase_start
+            now = time.monotonic()
+            durations[phase] = round((now - phase_start) * 1000)
+            phase_start = now
+
+        credentials = auth_service.get_auth_details()
+        move_root = credentials.get('user', {}).get('rootFolderId', '')
+        move_folders: Dict[str, str] = {}
 
         # ===== Resolve target folder once =====
         try:
-            target_info = drive_service.resolve_path(target_path)
+            target_info = drive_service.resolve_path(target_path, move_folders=move_folders, move_root=move_root)
         except FileNotFoundError:
             click.echo(f"❌ Target folder not found: {target_path}", err=True)
             sys.exit(1)
@@ -512,73 +524,76 @@ def move_path(paths: Tuple[str, ...], workers: int, on_conflict: str,
         target_uuid = target_info['uuid']
         target_resolved_path = target_info['path']
 
-        # Pre-fetch target listing once for conflict detection.
-        target_existing: Dict[str, Dict[str, Any]] = {}
-        try:
-            target_content = drive_service.get_folder_content(target_uuid)
-            for f in target_content.get('files', []):
-                plain = f.get('plainName', '') or f.get('name', '')
-                ext = f.get('type', '') or ''
-                name = f"{plain}.{ext}" if ext else plain
-                target_existing[name] = {'type': 'file', 'uuid': f.get('uuid')}
-            for d in target_content.get('folders', []):
-                name = d.get('plainName') or d.get('name')
-                if name:
-                    target_existing[name] = {'type': 'folder', 'uuid': d.get('uuid')}
-        except Exception as e:
-            if verbose:
-                click.echo(f"⚠️  Could not pre-scan target folder: {e}")
+        # Preflight reads both sides before scheduling any mutation.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            target_read = executor.submit(drive_service.get_folder_content, target_uuid, max_age=2)
+            # ===== Expand sources (wildcards + literals) =====
+            import fnmatch
+            # Each entry carries the source parent UUID from path resolution.
+            expanded: List[Tuple[str, str, str, str, Optional[str]]] = []
+            not_found: List[str] = []
+            glob_listings: Dict[str, Dict[str, Any]] = {}
 
-        # ===== Expand sources (wildcards + literals) =====
-        import fnmatch
-        # Each entry: (display_path, type, uuid, leaf_name)
-        expanded: List[Tuple[str, str, str, str]] = []
-        not_found: List[str] = []
+            def _is_glob(s: str) -> bool:
+                return any(c in s for c in '*?[')
 
-        def _is_glob(s: str) -> bool:
-            return any(c in s for c in '*?[')
+            for src in sources:
+                if _is_glob(src):
+                    # Split into parent + leaf pattern
+                    if '/' in src:
+                        parent_path = src.rsplit('/', 1)[0] or '/'
+                        leaf_pattern = src.rsplit('/', 1)[1]
+                    else:
+                        parent_path = '/'
+                        leaf_pattern = src
 
-        for src in sources:
-            if _is_glob(src):
-                # Split into parent + leaf pattern
-                if '/' in src:
-                    parent_path = src.rsplit('/', 1)[0] or '/'
-                    leaf_pattern = src.rsplit('/', 1)[1]
+                    try:
+                        if parent_path not in glob_listings:
+                            glob_listings[parent_path] = drive_service.list_folder_with_paths(
+                                parent_path, move_folders=move_folders, move_root=move_root,
+                            )
+                        listing = glob_listings[parent_path]
+                    except Exception as e:
+                        click.echo(f"❌ Could not list parent of '{src}': {e}", err=True)
+                        continue
+
+                    matched_any = False
+                    for f in listing.get('files', []):
+                        name = f.get('display_name') or f.get('plainName', '')
+                        if fnmatch.fnmatch(name, leaf_pattern):
+                            expanded.append((f.get('path', f"{parent_path}/{name}"),
+                                             'file', f['uuid'], name, listing.get('folder_uuid')))
+                            matched_any = True
+                    for d in listing.get('folders', []):
+                        name = d.get('display_name') or d.get('plainName', '')
+                        if fnmatch.fnmatch(name, leaf_pattern):
+                            expanded.append((d.get('path', f"{parent_path}/{name}"),
+                                             'folder', d['uuid'], name, listing.get('folder_uuid')))
+                            matched_any = True
+                    if not matched_any:
+                        not_found.append(src)
                 else:
-                    parent_path = '/'
-                    leaf_pattern = src
+                    try:
+                        info = drive_service.resolve_path(src, move_folders=move_folders, move_root=move_root)
+                        leaf = info['path'].rsplit('/', 1)[-1] or info['path']
+                        expanded.append((info['path'], info['type'], info['uuid'], leaf, info.get('parent_uuid')))
+                    except FileNotFoundError:
+                        not_found.append(src)
+                    except Exception as e:
+                        click.echo(f"❌ Error resolving '{src}': {e}", err=True)
+                        not_found.append(src)
 
-                try:
-                    listing = drive_service.list_folder_with_paths(parent_path)
-                except Exception as e:
-                    click.echo(f"❌ Could not list parent of '{src}': {e}", err=True)
-                    continue
-
-                matched_any = False
-                for f in listing.get('files', []):
-                    name = f.get('display_name') or f.get('plainName', '')
-                    if fnmatch.fnmatch(name, leaf_pattern):
-                        expanded.append((f.get('path', f"{parent_path}/{name}"),
-                                         'file', f['uuid'], name))
-                        matched_any = True
-                for d in listing.get('folders', []):
-                    name = d.get('display_name') or d.get('plainName', '')
-                    if fnmatch.fnmatch(name, leaf_pattern):
-                        expanded.append((d.get('path', f"{parent_path}/{name}"),
-                                         'folder', d['uuid'], name))
-                        matched_any = True
-                if not matched_any:
-                    not_found.append(src)
-            else:
-                try:
-                    info = drive_service.resolve_path(src)
-                    leaf = info['path'].rsplit('/', 1)[-1] or info['path']
-                    expanded.append((info['path'], info['type'], info['uuid'], leaf))
-                except FileNotFoundError:
-                    not_found.append(src)
-                except Exception as e:
-                    click.echo(f"❌ Error resolving '{src}': {e}", err=True)
-                    not_found.append(src)
+        target_existing: Dict[str, Dict[str, Any]] = {}
+        target_content = target_read.result()
+        for f in target_content.get('files', []):
+            plain = f.get('plainName', '') or f.get('name', '')
+            ext = f.get('type', '') or ''
+            name = f"{plain}.{ext}" if ext else plain
+            target_existing[name] = {'type': 'file', 'uuid': f.get('uuid')}
+        for d in target_content.get('folders', []):
+            name = d.get('plainName') or d.get('name')
+            if name:
+                target_existing[name] = {'type': 'folder', 'uuid': d.get('uuid')}
 
         for missing in not_found:
             click.echo(f"⚠️  Not found: {missing}", err=True)
@@ -590,15 +605,19 @@ def move_path(paths: Tuple[str, ...], workers: int, on_conflict: str,
         # Refuse to move an item into its current parent (no-op + confusing).
         # Also refuse to move a folder into itself / its descendant — but the
         # API will reject that, so we let it through and report the error.
-        filtered: List[Tuple[str, str, str, str]] = []
+        filtered: List[Tuple[str, str, str, str, Optional[str]]] = []
+        seen = set()
         for entry in expanded:
-            src_path, kind, uuid, leaf = entry
+            src_path, kind, uuid, leaf, parent_uuid = entry
             src_parent = src_path.rsplit('/', 1)[0] or '/'
-            if src_parent == target_resolved_path:
+            if parent_uuid == target_uuid or src_parent == target_resolved_path:
                 if verbose:
                     click.echo(f"  ⏭️  Already in target: {src_path}")
                 continue
-            filtered.append(entry)
+            identity = (kind, uuid)
+            if identity not in seen:
+                seen.add(identity)
+                filtered.append(entry)
         expanded = filtered
 
         if not expanded:
@@ -613,12 +632,12 @@ def move_path(paths: Tuple[str, ...], workers: int, on_conflict: str,
         # Decide per-item action: 'move', 'skip', or 'overwrite-then-move'.
         # Done sequentially before parallel execution so the user sees a
         # clean plan and we can short-circuit on dry-run.
-        plan: List[Tuple[str, str, str, str, str]] = []  # + action
+        plan: List[Tuple[str, str, str, str, Optional[str], str]] = []  # + action
         skipped_count = 0
-        for src_path, kind, uuid, leaf in expanded:
+        for src_path, kind, uuid, leaf, parent_uuid in expanded:
             existing = target_existing.get(leaf)
             if existing is None:
-                plan.append((src_path, kind, uuid, leaf, 'move'))
+                plan.append((src_path, kind, uuid, leaf, parent_uuid, 'move'))
                 continue
             if on_conflict == 'skip':
                 if verbose or dry_run:
@@ -630,14 +649,16 @@ def move_path(paths: Tuple[str, ...], workers: int, on_conflict: str,
                 click.echo(f"  ❌ Refusing to overwrite folder at target: {leaf}", err=True)
                 skipped_count += 1
                 continue
-            plan.append((src_path, kind, uuid, leaf, 'overwrite'))
+            plan.append((src_path, kind, uuid, leaf, parent_uuid, 'overwrite'))
 
         if dry_run:
-            for src_path, kind, _uuid, _leaf, action in plan:
+            for src_path, kind, _uuid, _leaf, _parent_uuid, action in plan:
                 marker = "🔁" if action == 'overwrite' else "➡️"
                 click.echo(f"  {marker} {kind}: {src_path}")
             click.echo(f"📊 Would move: {len(plan)}, skipped: {skipped_count}")
             return
+
+        finish_phase("preflight")
 
         # ===== Parallel execution =====
         success_count = 0
@@ -649,8 +670,8 @@ def move_path(paths: Tuple[str, ...], workers: int, on_conflict: str,
             with log_lock:
                 click.echo(msg, err=err)
 
-        def _do_move(item: Tuple[str, str, str, str, str]) -> Tuple[str, str]:
-            src_path, kind, uuid, leaf, action = item
+        def _do_move(item: Tuple[str, str, str, str, Optional[str], str]) -> Tuple[str, str]:
+            src_path, kind, uuid, leaf, parent_uuid, action = item
             try:
                 if action == 'overwrite':
                     existing = target_existing.get(leaf)
@@ -659,20 +680,23 @@ def move_path(paths: Tuple[str, ...], workers: int, on_conflict: str,
                             drive_service.delete_permanently_file(existing['uuid'])
                         except Exception as del_err:
                             return ('error', f"{src_path}: could not remove existing target ({del_err})")
-                if kind == 'file':
-                    drive_service.move_file(uuid, target_uuid)
+                move = drive_service.move_file if kind == 'file' else drive_service.move_folder
+                if parent_uuid is None:
+                    move(uuid, target_uuid)
                 else:
-                    drive_service.move_folder(uuid, target_uuid)
+                    move(uuid, target_uuid, source_parent_uuid=parent_uuid)
                 return ('ok', src_path)
             except Exception as move_err:
                 return ('error', f"{src_path}: {move_err}")
 
-        max_workers = max(1, min(workers, len(plan)))
+        default_workers = 8 if len(plan) >= 32 and all(item[1] == 'file' for item in plan) else 4
+        max_workers = max(1, min(default_workers if workers is None else workers, len(plan)))
         if verbose:
             click.echo(f"  🧵 Using {max_workers} worker(s)")
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [executor.submit(_do_move, item) for item in plan]
+            futures = {executor.submit(_do_move, item): item for item in plan}
+            pending_verification = []
             for fut in concurrent.futures.as_completed(futures):
                 try:
                     status, detail = fut.result()
@@ -684,17 +708,56 @@ def move_path(paths: Tuple[str, ...], workers: int, on_conflict: str,
                 if status == 'ok':
                     with counters_lock:
                         success_count += 1
-                    if verbose:
+                    item = futures[fut]
+                    if item[4] is not None:
+                        pending_verification.append(item)
+                    if verbose and item[4] is None:
                         _safe_log(f"  ✅ {detail}")
                 else:
                     with counters_lock:
                         error_count += 1
                     _safe_log(f"  ❌ {detail}", err=True)
 
-        # Final cache invalidation for the target (move_file/move_folder
-        # already pop both source-parent and target, but be explicit).
-        with drive_service.cache_lock:
-            drive_service.folder_content_cache.pop(target_uuid, None)
+        finish_phase("moves")
+        if pending_verification:
+            folder_ids = tuple({target_uuid, *(item[4] for item in pending_verification)})
+
+            def fresh_ids(folder_uuid: str):
+                content = drive_service.get_folder_content(folder_uuid, max_age=0)
+                return {row['uuid'] for group in ('files', 'folders') for row in content[group]}
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(2, len(folder_ids))) as executor:
+                remaining = pending_verification
+                for delay in (0, 0.25, 1):
+                    if delay:
+                        time.sleep(delay)
+                    try:
+                        listings = dict(zip(folder_ids, executor.map(fresh_ids, folder_ids)))
+                    except Exception:
+                        continue
+                    remaining = [
+                        item for item in pending_verification
+                        if item[2] in listings[item[4]] or item[2] not in listings[target_uuid]
+                    ]
+                    if not remaining:
+                        break
+            if remaining:
+                with drive_service.cache_lock:
+                    for folder_uuid in folder_ids:
+                        drive_service.folder_content_cache.pop(folder_uuid, None)
+                success_count -= len(remaining)
+                error_count += len(remaining)
+                for item in remaining:
+                    _safe_log(f"  ❌ Move unconfirmed: {item[0]}", err=True)
+            elif verbose:
+                for item in pending_verification:
+                    _safe_log(f"  ✅ {item[0]}")
+        else:
+            with drive_service.cache_lock:
+                drive_service.folder_content_cache.pop(target_uuid, None)
+        finish_phase("verification")
+        if timings:
+            click.echo(f"Move timings (ms): {json.dumps(durations)}")
 
         click.echo("=" * 40)
         click.echo("📊 Move Summary:")
@@ -2246,9 +2309,13 @@ def find(path: str, name_pattern: Optional[str], iname_pattern: Optional[str], m
 def rename(path: str, new_name: str):
     """Rename a file or folder at PATH to NEW_NAME."""
     try:
-        auth_service.get_auth_details()
-        resolved = drive_service.resolve_path(path)
-        drive_service.rename_item(resolved['uuid'], new_name)
+        auth = auth_service.get_auth_details()
+        resolved = drive_service.resolve_path(path, move_folders={}, move_root=auth['user']['rootFolderId'])
+        parent_uuid = resolved.get('parent_uuid')
+        if not parent_uuid:
+            raise ValueError('The account root cannot be renamed.')
+        rename_item = drive_service.rename_file if resolved['type'] == 'file' else drive_service.rename_folder
+        rename_item(resolved['uuid'], new_name, parent_uuid=parent_uuid)
         click.echo(f"✅ Renamed {path} to {new_name}")
     except FileNotFoundError:
         click.echo(f"❌ Path not found: {path}", err=True)
@@ -2484,11 +2551,11 @@ def trash_list(item_type: str, limit: int, as_json: bool):
 
 
 @cli.command('trash-restore')
-@click.argument('uuid_or_path')
+@click.argument('item_uuid')
 @click.option('--destination', '-d', default=None,
-              help='Destination folder path (default: original location)')
-def trash_restore(uuid_or_path: str, destination: Optional[str]):
-    """Restore an item from trash by UUID or path.
+              help='Destination folder path (default: the recorded original folder)')
+def trash_restore(item_uuid: str, destination: Optional[str]):
+    """Restore an item from trash by UUID.
 
     Examples:
       python cli.py trash-restore abc-def-123
@@ -2505,22 +2572,16 @@ def trash_restore(uuid_or_path: str, destination: Optional[str]):
                 sys.exit(1)
             dest_uuid = resolved['uuid']
 
-        # The API needs the item type, so try file first then folder. Keep the
-        # last failure so we surface the real reason instead of always claiming
-        # "not found" (which hid auth/network errors before).
-        item_uuid = uuid_or_path
-        last_error: Optional[Exception] = None
-        for itype in ('file', 'folder'):
-            try:
-                api_client.restore_item(item_uuid, itype, dest_uuid)
-                click.echo(f"✅ Restored {itype} {item_uuid}")
-                return
-            except Exception as restore_err:  # noqa: BLE001 — surfaced below if every type fails
-                last_error = restore_err
-
-        detail = f" ({last_error})" if last_error else ""
-        click.echo(f"❌ Could not restore item {item_uuid} — not found in trash{detail}", err=True)
-        sys.exit(1)
+        try:
+            api_client.restore_item(item_uuid, 'file', dest_uuid)
+            kind = 'file'
+        except ValueError as error:
+            cause = error.__cause__
+            if (not isinstance(cause, requests.exceptions.HTTPError)
+                    or cause.response is None or cause.response.status_code != 404):
+                raise
+            kind = drive_service.restore_trashed_item(item_uuid, dest_uuid)
+        click.echo(f"✅ Restored {kind} {item_uuid}")
 
     except Exception as e:
         click.echo(f"❌ Error: {e}", err=True)

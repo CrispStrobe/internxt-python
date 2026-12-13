@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.1.1
+
+- Restore trashed files and folders by UUID on current Internxt gateways.
+- Rename by the resolved item type and reuse its parent UUID to invalidate the cache.
+- Include the CLI and its runtime modules in the Python package.
 
 ### Fixed
 - **Search works again.** Internxt replaced `GET /fuzzy/{query}` with

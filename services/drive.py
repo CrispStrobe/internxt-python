@@ -74,6 +74,7 @@ class DriveService:
         self.auth = auth_service
 
         self.folder_content_cache = {}
+        self._strict_listings: Dict[str, Tuple[float, int]] = {}
         self.cache_lock = threading.Lock()
         # Cache TTL for folder content listings. Bumped from 10m to 1h so that
         # long-running batch uploads (where we walk a remote tree once at the
@@ -755,13 +756,18 @@ class DriveService:
 
     # ========== PATH RESOLUTION ==========
 
-    def resolve_path(self, path: str) -> Dict[str, Any]:
+    def resolve_path(
+        self, path: str, *, move_folders: Optional[Dict[str, str]] = None,
+        move_root: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Resolve a path to UUID and metadata
         Returns: {'type': 'file'/'folder', 'uuid': str, 'metadata': dict, 'path': str}
         """
-        credentials = self.auth.get_auth_details()
-        root_folder_uuid = credentials['user'].get('rootFolderId', '')
+        root_folder_uuid = move_root
+        if root_folder_uuid is None:
+            credentials = self.auth.get_auth_details()
+            root_folder_uuid = credentials['user'].get('rootFolderId', '')
         
         path = path.strip()
 
@@ -784,7 +790,21 @@ class DriveService:
         
         for i, part in enumerate(path_parts):
             is_last_part = (i == len(path_parts) - 1)
-            folder_content = self.get_folder_content(current_folder_uuid)
+            folder_path = '/' + '/'.join(path_parts[:i + 1])
+            if not is_last_part and move_folders is not None and folder_path in move_folders:
+                current_folder_uuid = move_folders[folder_path]
+                resolved_path_parts.append(part)
+                continue
+            if move_folders is not None and not is_last_part:
+                auth_marker = hash(self.api.session.headers.get('Authorization'))
+                folders = self._get_all_folders(current_folder_uuid, strict=True)
+                if auth_marker != hash(self.api.session.headers.get('Authorization')):
+                    raise RuntimeError("Internxt session changed during path resolution")
+                folder_content = {'folders': folders, 'files': []}
+            elif move_folders is not None:
+                folder_content = self.get_folder_content(current_folder_uuid, max_age=2)
+            else:
+                folder_content = self.get_folder_content(current_folder_uuid)
             
             # Look for folder
             found_folder = None
@@ -806,13 +826,30 @@ class DriveService:
                         break
             
             if found_folder and (not is_last_part or not found_file):
+                if move_folders is not None:
+                    # The same parent often contains both selected move directories.
+                    # Cache its exact, unambiguous child folder identities for this command.
+                    children: Dict[str, List[str]] = {}
+                    for child in folder_content['folders']:
+                        canonical = child.get('plainName', child.get('name'))
+                        for name in {canonical, child.get('name')}:
+                            if name and '/' not in name:
+                                ids = children.setdefault(name, [])
+                                ids.append(child['uuid'] if name == canonical else '')
+                    parent_path = '/'.join(path_parts[:i])
+                    for name, ids in children.items():
+                        child_path = f"/{parent_path}/{name}" if parent_path else f"/{name}"
+                        if len(ids) == 1 and ids[0]:
+                            move_folders[child_path] = ids[0]
+                        else:
+                            move_folders.pop(child_path, None)
                 resolved_path_parts.append(found_folder.get('plainName', part))
-                current_folder_uuid = found_folder['uuid']
-                
+                parent_uuid, current_folder_uuid = current_folder_uuid, found_folder['uuid']
                 if is_last_part:
                     return {
                         'type': 'folder', 'uuid': found_folder['uuid'],
-                        'metadata': found_folder, 'path': '/' + '/'.join(resolved_path_parts)
+                        'metadata': found_folder, 'path': '/' + '/'.join(resolved_path_parts),
+                        **({'parent_uuid': parent_uuid} if move_folders is not None else {}),
                     }
                     
             elif found_file and is_last_part:
@@ -823,7 +860,8 @@ class DriveService:
                 
                 return {
                     'type': 'file', 'uuid': found_file['uuid'],
-                    'metadata': found_file, 'path': '/' + '/'.join(resolved_path_parts)
+                    'metadata': found_file, 'path': '/' + '/'.join(resolved_path_parts),
+                    **({'parent_uuid': current_folder_uuid} if move_folders is not None else {}),
                 }
             else:
                 current_path = '/' + '/'.join(resolved_path_parts + [part])
@@ -852,7 +890,10 @@ class DriveService:
         
         return self.download_file(file_uuid, destination_path_str)
 
-    def list_folder_with_paths(self, folder_path: str = "/") -> Dict[str, List[Dict[str, Any]]]:
+    def list_folder_with_paths(
+        self, folder_path: str = "/", *, move_folders: Optional[Dict[str, str]] = None,
+        move_root: Optional[str] = None,
+    ) -> Dict[str, List[Dict[str, Any]]]:
         """List folder contents with full paths.
 
         Note: caller is responsible for any human-readable status output.
@@ -862,17 +903,16 @@ class DriveService:
         bytes).  The CLI's text-mode codepath in `cli.py:list_path`
         still echoes the header for human users.
         """
-        if folder_path == "" or folder_path == "/":
-            resolved = self.resolve_path("/")
-        else:
-            resolved = self.resolve_path(folder_path)
-        
+        resolved = (self.resolve_path(folder_path or "/", move_folders=move_folders, move_root=move_root)
+                    if move_folders is not None else self.resolve_path(folder_path or "/"))
+
         if resolved['type'] != 'folder':
             raise ValueError(f"Path '{folder_path}' is a file, not a folder")
         
         folder_uuid = resolved['uuid']
         base_path = resolved['path']
-        content = self.get_folder_content(folder_uuid)
+        content = (self.get_folder_content(folder_uuid, max_age=2)
+                   if move_folders is not None else self.get_folder_content(folder_uuid))
         
         # Enhance with path info
         enhanced_folders = []
@@ -913,7 +953,8 @@ class DriveService:
         return {
             'folders': enhanced_folders,
             'files': enhanced_files,
-            'current_path': base_path
+            'current_path': base_path,
+            **({'folder_uuid': folder_uuid} if move_folders is not None else {}),
         }
 
     def find_files(self, search_term: str, folder_path: str = "/", case_sensitive: bool = False, max_depth: int = -1) -> List[Dict[str, Any]]:
@@ -985,6 +1026,68 @@ class DriveService:
         except Exception as e:
             raise Exception(f"Failed to trash folder: {e}")
 
+    def restore_trashed_item(self, item_uuid: str, destination_uuid: Optional[str] = None) -> str:
+        """Restore a confirmed trash item on gateways that restore via move."""
+        page_size = 50
+        offset = 0
+        while True:
+            page = self.api.get_trash_content(offset=offset, limit=page_size)
+            matches = [
+                (kind, item)
+                for kind, group in (('file', 'files'), ('folder', 'folders'))
+                for item in page[group]
+                if item.get('uuid') == item_uuid
+            ]
+            if matches:
+                if len(matches) != 1:
+                    raise ValueError("The item is ambiguous in trash")
+                kind, item = matches[0]
+                break
+            if max(len(page['files']), len(page['folders'])) < page_size:
+                raise FileNotFoundError("The item was not found in trash")
+            offset += page_size
+
+        parent_uuid = destination_uuid or item.get('folderUuid' if kind == 'file' else 'parentUuid')
+        if not parent_uuid and kind == 'folder':
+            parent = item.get('parent')
+            if isinstance(parent, dict):
+                parent_uuid = parent.get('uuid')
+            if not parent_uuid:
+                parent_uuid = self.api.get_folder_metadata(item_uuid).get('parentUuid')
+        if not isinstance(parent_uuid, str) or not parent_uuid:
+            raise ValueError("The original folder is unavailable. Pass --destination.")
+        plain_name = item.get('plainName') or item.get('name')
+        if not isinstance(plain_name, str) or not plain_name:
+            raise ValueError("The trash item has no usable name")
+
+        def display_name(row, group):
+            name = row.get('plainName') or row.get('name') or ''
+            extension = row.get('type') if group == 'files' else None
+            return f"{name}.{extension}" if extension else name
+
+        group = 'files' if kind == 'file' else 'folders'
+        name = display_name(item, group).casefold()
+        contents = self.get_folder_content(parent_uuid, max_age=0)
+        if any(display_name(row, rows).casefold() == name
+               for rows in ('files', 'folders') for row in contents[rows]):
+            raise ValueError("The restore destination already has an item with that name")
+
+        move = self.api.move_file if kind == 'file' else self.api.move_folder
+        try:
+            move(item_uuid, parent_uuid)
+        finally:
+            with self.cache_lock:
+                self.folder_content_cache.pop(parent_uuid, None)
+
+        for delay in (0, 0.25, 0.75, 1.5):
+            if delay:
+                time.sleep(delay)
+            current = self.get_folder_content(parent_uuid, max_age=0)
+            if any(row['uuid'] == item_uuid and display_name(row, group).casefold() == name
+                   for row in current[group]):
+                return kind
+        raise RuntimeError("The gateway accepted the restore, but it could not be confirmed")
+
     def trash_by_path(self, path: str) -> Dict[str, Any]:
         """Move file or folder to trash by path"""
         print(f"🗑️  Moving to trash: {path}")
@@ -1027,29 +1130,37 @@ class DriveService:
 
     # ========== MOVE AND RENAME OPERATIONS ==========
 
-    def move_file(self, file_uuid: str, destination_folder_uuid: str) -> Dict[str, Any]:
+    def move_file(self, file_uuid: str, destination_folder_uuid: str, *, source_parent_uuid: Optional[str] = None) -> Dict[str, Any]:
         """Move file to different folder"""
         try:
-            self._clear_parent_cache_for_item(file_uuid, 'file')
+            if source_parent_uuid is None:
+                self._clear_parent_cache_for_item(file_uuid, 'file')
             response = self.api.move_file(file_uuid, destination_folder_uuid)
-            with self.cache_lock:
-                self.folder_content_cache.pop(destination_folder_uuid, None)
             return {'success': True, 'message': f'File moved successfully to: {destination_folder_uuid}', 'result': response}
         except Exception as e:
             raise Exception(f"Failed to move file: {e}")
+        finally:
+            with self.cache_lock:
+                if source_parent_uuid is not None:
+                    self.folder_content_cache.pop(source_parent_uuid, None)
+                self.folder_content_cache.pop(destination_folder_uuid, None)
 
-    def move_folder(self, folder_uuid: str, destination_folder_uuid: str) -> Dict[str, Any]:
+    def move_folder(self, folder_uuid: str, destination_folder_uuid: str, *, source_parent_uuid: Optional[str] = None) -> Dict[str, Any]:
         """Move folder to different folder"""
         try:
-            self._clear_parent_cache_for_item(folder_uuid, 'folder')
+            if source_parent_uuid is None:
+                self._clear_parent_cache_for_item(folder_uuid, 'folder')
             response = self.api.move_folder(folder_uuid, destination_folder_uuid)
-            with self.cache_lock:
-                self.folder_content_cache.pop(destination_folder_uuid, None)
             return {'success': True, 'message': f'Folder moved successfully to: {destination_folder_uuid}', 'result': response}
         except Exception as e:
             raise Exception(f"Failed to move folder: {e}")
+        finally:
+            with self.cache_lock:
+                if source_parent_uuid is not None:
+                    self.folder_content_cache.pop(source_parent_uuid, None)
+                self.folder_content_cache.pop(destination_folder_uuid, None)
 
-    def rename_file(self, file_uuid: str, new_name: str) -> Dict[str, Any]:
+    def rename_file(self, file_uuid: str, new_name: str, *, parent_uuid: Optional[str] = None) -> Dict[str, Any]:
         """Rename file"""
         try:
             # Parse name and extension
@@ -1063,20 +1174,30 @@ class DriveService:
                 
             response = self.api.rename_file(file_uuid, plain_name, file_type)
 
-            self._clear_parent_cache_for_item(file_uuid, 'file')
+            if parent_uuid is None:
+                self._clear_parent_cache_for_item(file_uuid, 'file')
 
             return {'success': True, 'message': f'File renamed successfully to: {new_name}', 'result': response}
         except Exception as e:
             raise Exception(f"Failed to rename file: {e}")
+        finally:
+            if parent_uuid is not None:
+                with self.cache_lock:
+                    self.folder_content_cache.pop(parent_uuid, None)
 
-    def rename_folder(self, folder_uuid: str, new_name: str) -> Dict[str, Any]:
+    def rename_folder(self, folder_uuid: str, new_name: str, *, parent_uuid: Optional[str] = None) -> Dict[str, Any]:
         """Rename folder"""
         try:
             response = self.api.rename_folder(folder_uuid, new_name)
-            self._clear_parent_cache_for_item(folder_uuid, 'folder')
+            if parent_uuid is None:
+                self._clear_parent_cache_for_item(folder_uuid, 'folder')
             return {'success': True, 'message': f'Folder renamed successfully to: {new_name}', 'result': response}
         except Exception as e:
             raise Exception(f"Failed to rename folder: {e}")
+        finally:
+            if parent_uuid is not None:
+                with self.cache_lock:
+                    self.folder_content_cache.pop(parent_uuid, None)
         
     def move_item(self, item_uuid: str, destination_folder_uuid: str) -> Dict[str, Any]:
         """Move file or folder to different folder (WebDAV required)"""
@@ -1619,33 +1740,57 @@ class DriveService:
 
     # ========== CORE OPERATIONS ==========
 
-    def get_folder_content(self, folder_uuid: str) -> Dict[str, List[Dict[str, Any]]]:
+    def get_folder_content(self, folder_uuid: str, *, max_age: Optional[float] = None) -> Dict[str, List[Dict[str, Any]]]:
         """Get folder contents, with caching"""
         
+        authorization = self.api.session.headers.get('Authorization') if max_age is not None else None
+        auth_marker = hash(authorization) if authorization is not None else None
         # --- BEGIN CACHE CHECK ---
         with self.cache_lock:
             cached_item = self.folder_content_cache.get(folder_uuid)
             if cached_item:
                 cache_time, content = cached_item
-                if (time.time() - cache_time) < self.CACHE_DURATION_SECONDS:
-                    # Return the cached content if it's not expired
+                age = time.time() - cache_time
+                if max_age is None and 0 <= age < self.CACHE_DURATION_SECONDS:
+                    return content
+                if (max_age is not None and 0 <= age < max_age
+                        and self._strict_listings.get(folder_uuid) == (cache_time, auth_marker)):
                     return content
         # --- END CACHE CHECK ---
 
         try:
-            self.auth.get_auth_details()  # ensures session is initialized
-            folders = self._get_all_folders(folder_uuid)
-            files = self._get_all_files(folder_uuid)
+            if authorization is None:
+                self.auth.get_auth_details()
+            if max_age is None:
+                folders = self._get_all_folders(folder_uuid)
+                files = self._get_all_files(folder_uuid)
+            else:
+                auth_marker = hash(self.api.session.headers.get('Authorization'))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+                    folders_request = executor.submit(self._get_all_folders, folder_uuid, strict=True)
+                    files_request = executor.submit(self._get_all_files, folder_uuid, strict=True)
+                    folders = folders_request.result()
+                    files = files_request.result()
+                if auth_marker != hash(self.api.session.headers.get('Authorization')):
+                    raise RuntimeError("Internxt session changed during folder listing")
             content = {'folders': folders, 'files': files}
 
             # --- BEGIN CACHE SET ---
             with self.cache_lock:
                 # Store the new content with the current time
-                self.folder_content_cache[folder_uuid] = (time.time(), content)
+                observed = time.time()
+                self.folder_content_cache[folder_uuid] = (observed, content)
+                if auth_marker is not None:
+                    self._strict_listings.pop(folder_uuid, None)
+                    if len(self._strict_listings) >= 16:
+                        del self._strict_listings[next(iter(self._strict_listings))]
+                    self._strict_listings[folder_uuid] = (observed, auth_marker)
             # --- END CACHE SET ---
             
             return content
         except Exception as e:
+            if max_age is not None:
+                raise
             print(f"Error getting folder content: {e}")
             return {'folders': [], 'files': []}
         
@@ -1679,37 +1824,51 @@ class DriveService:
 
         return self.get_folder_content(folder_uuid)
 
-    def _get_all_folders(self, folder_uuid: str, offset: int = 0) -> List[Dict[str, Any]]:
+    def _get_all_folders(self, folder_uuid: str, offset: int = 0, *, strict: bool = False) -> List[Dict[str, Any]]:
         """Recursively get all folders with pagination"""
         try:
             limit = 50 
             response = self._call_api_with_retry(
                 lambda: self.api.get_folder_folders(folder_uuid, offset, limit),
                 f'folders/content/{folder_uuid}/folders?offset={offset}')
-            folders = response.get('result', response.get('folders', []))
+            folders = response.get('result', response.get('folders', None if strict else []))
+
+            if strict and (not isinstance(folders, list) or any(
+                not isinstance(item, dict) or not item.get('uuid') for item in folders
+            )):
+                raise ValueError("Invalid folder folders listing")
 
             if len(folders) == limit: 
-                folders.extend(self._get_all_folders(folder_uuid, offset + limit)) 
+                folders.extend(self._get_all_folders(folder_uuid, offset + limit, strict=strict))
 
             return folders
         except Exception as e:
+            if strict:
+                raise
             print(f"Warning: Failed to get folders: {e}")
             return []
 
-    def _get_all_files(self, folder_uuid: str, offset: int = 0) -> List[Dict[str, Any]]:
+    def _get_all_files(self, folder_uuid: str, offset: int = 0, *, strict: bool = False) -> List[Dict[str, Any]]:
         """Recursively get all files with pagination"""
         try:
             limit = 50
             response = self._call_api_with_retry(
                 lambda: self.api.get_folder_files(folder_uuid, offset, limit),
                 f'folders/content/{folder_uuid}/files?offset={offset}')
-            files = response.get('result', response.get('files', []))
+            files = response.get('result', response.get('files', None if strict else []))
+
+            if strict and (not isinstance(files, list) or any(
+                not isinstance(item, dict) or not item.get('uuid') for item in files
+            )):
+                raise ValueError("Invalid folder files listing")
 
             if len(files) == limit: 
-                files.extend(self._get_all_files(folder_uuid, offset + limit)) 
+                files.extend(self._get_all_files(folder_uuid, offset + limit, strict=strict))
 
             return files
         except Exception as e:
+            if strict:
+                raise
             print(f"Warning: Failed to get files: {e}")
             return []
         

@@ -7,6 +7,7 @@ error handling) is correct.
 from unittest.mock import patch
 
 import pytest
+import requests
 from click.testing import CliRunner
 
 from cli import cli
@@ -139,6 +140,41 @@ def test_trash_restore_with_destination(runner):
         result = runner.invoke(cli, ['trash-restore', 'item-uuid', '-d', '/Documents'])
     assert result.exit_code == 0, result.output
     mock_restore.assert_called_once_with('item-uuid', 'file', 'dest-uuid')
+
+
+@pytest.mark.parametrize('status', [404, 401])
+def test_trash_restore_only_falls_back_when_legacy_route_is_missing(runner, status):
+    response = requests.Response()
+    response.status_code = status
+
+    def restore(*args):
+        raise ValueError('legacy API error') from requests.HTTPError(response=response)
+
+    with patch('cli.auth_service.get_auth_details', return_value={}), \
+         patch('cli.api_client.restore_item', side_effect=restore) as legacy, \
+         patch('cli.drive_service.restore_trashed_item', return_value='folder') as fallback:
+        result = runner.invoke(cli, ['trash-restore', 'item-uuid'])
+    legacy.assert_called_once()
+    if status == 404:
+        assert result.exit_code == 0, result.output
+        assert 'folder' in result.output
+        fallback.assert_called_once_with('item-uuid', None)
+    else:
+        assert result.exit_code != 0
+        fallback.assert_not_called()
+
+
+def test_rename_uses_folder_type_and_parent_from_resolution(runner):
+    with patch('cli.auth_service.get_auth_details', return_value={'user': {'rootFolderId': 'root'}}), \
+         patch('cli.drive_service.resolve_path', return_value={
+             'type': 'folder', 'uuid': 'folder', 'parent_uuid': 'parent',
+         }), \
+         patch('cli.drive_service.rename_folder') as rename_folder, \
+         patch('cli.drive_service.rename_file') as rename_file:
+        result = runner.invoke(cli, ['rename', '/parent/folder', 'renamed'])
+    assert result.exit_code == 0, result.output
+    rename_folder.assert_called_once_with('folder', 'renamed', parent_uuid='parent')
+    rename_file.assert_not_called()
 
 
 # ---------- trash-clear ----------

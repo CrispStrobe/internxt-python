@@ -17,6 +17,7 @@ requirements = [
     "cryptography>=41.0.0",
     "mnemonic>=0.20",          # ✅ Added missing mnemonic package
     "click>=8.1.0",
+    "pyotp>=2.9.0",
     "tqdm>=4.65.0",
     "keyring>=24.0.0",
     "Flask>=2.3.0",            # Optional for WebDAV
@@ -37,14 +38,15 @@ extras_require = {
 
 setup(
     name="internxt-python-cli",        # ✅ Changed name to avoid conflicts
-    version="1.1.0",
+    version="1.1.1",
     author="Internxt Python CLI",
     author_email="hello@internxt.com",
     description="A Python CLI for Internxt encrypted cloud storage",
     long_description=long_description,
     long_description_content_type="text/markdown",
     url="https://github.com/internxt/python-cli",
-    packages=find_packages(include=['internxt_cli', 'internxt_cli.*']),
+    packages=find_packages(include=['config', 'config.*', 'services', 'services.*', 'utils', 'utils.*']),
+    py_modules=["cli"],
     classifiers=[
         "Development Status :: 4 - Beta",
         "Intended Audience :: Developers",
